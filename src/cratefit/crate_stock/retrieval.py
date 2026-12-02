@@ -30,6 +30,7 @@ class Shelf:
 
 def lexical_candidates(frame, rows):
     shelf = Shelf(rows)
+    literal_terms = set(frame.loading_trace.get('literal_terms', ()))
     visible = {}
     for row in shelf.listings:
         if row.ref in frame.withdrawn or not active(row, frame.demand.at):
@@ -38,8 +39,10 @@ def lexical_candidates(frame, rows):
             visible[row.ref] = row
     scores = list(shelf.lexical(frame, visible))
     for row, weight, hits in scores:
+        literal_hits = sorted(literal_terms & hits.keys())
         packing_details = row.packing_details | {'starts': row.starts, 'ends': row.ends, 'field': row.field,
-                             'keywords': row.keywords, 'matched': sorted(hits)}
+                             'keywords': row.keywords, 'matched': sorted(hits),
+                             'matched_literal': literal_hits}
         frame.rentable_bins[row.ref] = PackingOption(row.ref, row.label, row.group, packing_details).vote('lexical', weight)
     augment(frame, visible)
     operational_constraints(frame)

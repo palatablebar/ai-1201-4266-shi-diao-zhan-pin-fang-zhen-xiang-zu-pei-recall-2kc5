@@ -68,3 +68,27 @@ class TestBusinessRules(TestCase):
         pairs = list(service.index_rows(ROWS))
         self.assertEqual(len(set(pairs)), len(pairs))
         self.assertGreater(len(pairs), len(ROWS))
+
+    def test_lexical_channel_marks_literal_vs_expansion_hits(self):
+        frame = incoming()
+        frame.packing_terms = tuple(dict.fromkeys(
+            ('石雕', '防震箱', '竖放', '展品箱', 'stonecrate')))
+        frame.internal['grants'] = {entry.get('access_class') for entry in ROWS}
+        frame.loading_trace['rewritten'] = frame.demand.query
+        frame.loading_trace['literal_terms'] = ('石雕', '防震箱', '竖放')
+        service.evaluate(frame, ROWS)
+        literal_bins = {ref for ref, option in frame.rentable_bins.items()
+                        if option.packing_details.get('matched_literal')}
+        expansion_only = {ref for ref, option in frame.rentable_bins.items()
+                          if option.packing_details.get('matched')
+                          and not option.packing_details.get('matched_literal')}
+        # replacement-a's field repeats the query phrase, so it carries literal evidence.
+        self.assertIn('replacement-a', literal_bins)
+        # Every surviving bin keeps the full matched-token list regardless of tier.
+        for option in frame.rentable_bins.values():
+            self.assertTrue(option.packing_details['matched'])
+            self.assertEqual(option.packing_details['matched_literal'],
+                             sorted(set(option.packing_details['matched_literal'])))
+        # A bin hit only through an expanded keyword must not claim literal evidence.
+        for ref in expansion_only:
+            self.assertEqual(frame.rentable_bins[ref].packing_details['matched_literal'], [])

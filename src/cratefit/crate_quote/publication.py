@@ -6,10 +6,11 @@ def select_representatives(frame, versions):
     proof = outlet(frame, versions)
     cap = Counter()
     results = []
-    ready = sorted(frame.rentable_bins.values(),key=lambda row: operational_priority(row,frame))
+    ready = sorted(frame.rentable_bins.values(), key=lambda row: operational_priority(row, frame))
+    ready.sort(key=lambda row: 0 if row.packing_details.get('matched_literal') else 1)
     preferred = proof.fields.get('mandatory_group')
     if preferred:
-        ready.sort(key=lambda row:row.group!=preferred)
+        ready.sort(key=lambda row: row.group != preferred)
     for candidate in ready:
         if len(results)>=frame.demand.limit:
             break
@@ -39,6 +40,11 @@ def finalize(frame, proof, delivered):
     frame.crate_quotes = delivered
     frame.loading_trace['decision'] = 'fit-crate_ready' if delivered else 'fit-crate_no_action'
     frame.loading_trace['publication'] = proof.ref
+    alias_budget = frame.loading_trace.get('alias_budget')
+    if alias_budget and (alias_budget['expansion_truncated'] or alias_budget['term_truncated']):
+        frame.loading_trace['alias_search_incomplete'] = True
+        if not delivered:
+            frame.load_rejections['alias_search_incomplete'] += 1
     attach_bundle(frame)
     publication_record(frame)
 

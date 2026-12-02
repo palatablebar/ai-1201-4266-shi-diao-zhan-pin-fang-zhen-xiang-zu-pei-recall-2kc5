@@ -1,7 +1,12 @@
-from heapq import heappop, heappush
+from collections import deque
 import re
 
 from ..schema import ContractError, active, number, phrase, terms, validate_request_filters
+
+EXPANSION_LIMIT = 18
+TERM_LIMIT = 40
+MAX_ALIAS_DEPTH = 5
+
 
 def resolve_glossary(rows, scope, at):
     applicable = [row for row in rows if active(row, at) and row.scope in ('global', scope)]
@@ -12,32 +17,56 @@ def resolve_glossary(rows, scope, at):
     return references
 
 
-def resolve_terms(query, glossary, matches, expansion_limit=18):
-    # For fault descriptions, retain separate first-level alias evidence for each matched phrase.
-    roots = [rule for rule in glossary.values() if matches(query,rule.form)]
-    roots.sort(key=lambda item:(-len(item.form),-item.priority,item.ref))
-    output, rule_ids, cycles = {}, {}, set()
+def resolve_terms(query, glossary, matches, expansion_limit=EXPANSION_LIMIT):
+    # Each matched colloquial form owns a lane. Lanes take one equivalent per
+    # turn, so a cold alias chain reaches its second hop before a broad common
+    # phrase can spend the whole retrieval budget on its first hop.
+    roots = [rule for rule in glossary.values() if matches(query, rule.form)]
+    roots.sort(key=lambda item: (-len(item.form), -item.priority, item.ref))
+    # Lane state:
+    #   nodes   - deque of (called_form, route_frozenset, depth) still to open
+    #   yields  - deque of (equivalent, route, depth) waiting to be emitted
+    #   reached - forms already opened in this lane (dedupe / cycle guard)
+    lanes = []
     for initial in roots:
-        from collections import deque
-        pending = deque([(initial.form, frozenset({initial.form}), 0)])
-        reached = set()
-        while pending and len(output)<expansion_limit:
-            called, route, distance = pending.popleft()
-            if called in reached:
+        lanes.append({'nodes': deque([(initial.form, frozenset({initial.form}), 0)]),
+                      'yields': deque(), 'reached': set()})
+    output, rule_ids, cycles = {}, {}, set()
+    budget_cut = False
+
+    def open_node(lane, called, route, distance):
+        lane['reached'].add(called)
+        rule_ids[glossary[called].ref] = None
+        for equivalent in glossary[called].expansions:
+            if equivalent in route:
+                cycles.add(equivalent)
                 continue
-            reached.add(called)
-            alias = glossary[called]
-            rule_ids[alias.ref] = None
-            for equivalent in alias.expansions:
-                if equivalent in route:
-                    cycles.add(equivalent)
+            lane['yields'].append((equivalent, route, distance))
+            if equivalent in glossary and distance < MAX_ALIAS_DEPTH:
+                lane['nodes'].append((equivalent, route | {equivalent}, distance + 1))
+
+    while any(lane['nodes'] or lane['yields'] for lane in lanes) and len(output) < expansion_limit:
+        progressed = False
+        for lane in lanes:
+            if len(output) >= expansion_limit:
+                budget_cut = True
+                break
+            if not lane['yields']:
+                while lane['nodes'] and lane['nodes'][0][0] in lane['reached']:
+                    lane['nodes'].popleft()
+                if not lane['nodes']:
                     continue
-                output.setdefault(equivalent,None)
-                if equivalent in glossary and distance<5:
-                    pending.append((equivalent,route | {equivalent},distance+1))
-                if len(output)>=expansion_limit:
-                    break
-    return list(output),list(rule_ids),cycles
+                open_node(lane, *lane['nodes'].popleft())
+                if not lane['yields']:
+                    continue
+            equivalent, route, distance = lane['yields'].popleft()
+            progressed = True
+            output.setdefault(equivalent, None)
+        if not progressed:
+            break
+    queued_remainder = any(lane['nodes'] or lane['yields'] for lane in lanes)
+    truncated = budget_cut or queued_remainder
+    return list(output), list(rule_ids), cycles, truncated
 
 
 def bounded_phrase(query, form):
@@ -49,11 +78,22 @@ def rewrite(frame, rows):
     cleaned = normalized
     cleaned = strip_facets(frame, cleaned)
     dictionary = resolve_glossary(rows, frame.demand.scope, frame.demand.at)
-    expansions, triggered, cycles = resolve_terms(cleaned, dictionary, matcher)
-    clue_tokens = (token for form in (cleaned, *expansions) for token in terms(form))
-    frame.packing_terms = tuple(dict.fromkeys(clue_tokens))[:40]
+    expansions, triggered, cycles, expansion_cut = resolve_terms(cleaned, dictionary, matcher)
+    literal_terms = tuple(terms(cleaned))
+    clue_tokens = tuple(dict.fromkeys(
+        token for form in (cleaned, *expansions) for token in terms(form)))
+    frame.packing_terms = clue_tokens[:TERM_LIMIT]
     frame.loading_trace['rewritten'] = cleaned
     frame.loading_trace['glossary_rules'] = triggered
+    frame.loading_trace['literal_terms'] = literal_terms
+    frame.loading_trace['alias_budget'] = {
+        'expansion_limit': EXPANSION_LIMIT,
+        'expansions_used': len(expansions),
+        'term_limit': TERM_LIMIT,
+        'terms_kept': len(frame.packing_terms),
+        'expansion_truncated': expansion_cut,
+        'term_truncated': len(clue_tokens) > TERM_LIMIT,
+    }
     if cycles:
         frame.load_rejections['alias_cycle_stopped'] += len(cycles)
     annotate(frame, normalized, expansions)
